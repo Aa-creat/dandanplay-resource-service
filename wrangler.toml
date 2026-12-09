@@ -1,0 +1,17 @@
+name = "tantanplay"
+main = "cf-worker/worker.js"
+compatibility_date = "2026-06-14"
+workers_dev = false
+keep_vars = true
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+
+[vars]
+ALLOWED_UA_PREFIX = "dandanplay/android "
