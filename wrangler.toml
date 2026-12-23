@@ -5,13 +5,11 @@ workers_dev = false
 keep_vars = true
 
 [observability]
-enabled = true
-head_sampling_rate = 1
+enabled = false
 
 [observability.logs]
-enabled = true
-head_sampling_rate = 1
-invocation_logs = true
+enabled = false
+invocation_logs = false
 
 [vars]
 ALLOWED_UA_PREFIX = "dandanplay/android "

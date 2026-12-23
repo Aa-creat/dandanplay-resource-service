@@ -43,6 +43,18 @@ const SAMPLE_LIST_HTML = `
 <a href="/topics/list/page/2?keyword=Test">下一頁</a>
 `
 
+const makeRow = (pageUrl, title, magnet = 'magnet:?xt=urn:btih:abcdef123456') => `
+<tr class="">
+  <td><span style="display: none;">2026/12/20 12:34</span></td>
+  <td><a href="/topics/list/sort_id/2"><font color=red>動畫</font></a></td>
+  <td class="title">
+    <span class="tag"><a href="/topics/list/team_id/42"> 字幕組A</a></span>
+    <a href="${pageUrl}" target="_blank">${title}</a>
+  </td>
+  <td><a href="${magnet}">magnet</a></td>
+  <td>1.2GB</td>
+</tr>`
+
 test('gatekeeper blocks http, wrong host, POST, invalid UA, /, /self, /.env, and optional API_SECRET', async () => {
   let res = await handleRequest(new Request('http://secret-host.example.org/type', { headers: VALID_UA }), BASE_ENV)
   assert.equal(res.status, 403)
@@ -63,6 +75,14 @@ test('gatekeeper blocks http, wrong host, POST, invalid UA, /, /self, /.env, and
 
   const secretEnv = { ...BASE_ENV, API_SECRET: 'top-secret-key' }
   res = await handleRequest(new Request('https://secret-host.example.org/type', { headers: VALID_UA }), secretEnv)
+  assert.equal(res.status, 403)
+
+  res = await handleRequest(
+    new Request('https://secret-host.example.org/type', {
+      headers: { ...VALID_UA, 'x-api-key': 'short' },
+    }),
+    secretEnv,
+  )
   assert.equal(res.status, 403)
 
   res = await handleRequest(
@@ -137,6 +157,7 @@ test('HTML extraction and live /list handler produce DanDanPlay-compatible JSON 
   )
 
   assert.equal(res.status, 200)
+  assert.equal(res.headers.get('content-security-policy'), "default-src 'none'")
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff')
   assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow, noarchive')
   assert.equal(res.headers.get('x-frame-options'), 'DENY')
@@ -144,4 +165,84 @@ test('HTML extraction and live /list handler produce DanDanPlay-compatible JSON 
   const json = await res.json()
   assert.equal(json.HasMore, true)
   assert.equal(json.Resources.length, 2)
+})
+
+test('extractList accepts valid /topics/view/ PageUrl and rejects injected or external URLs', () => {
+  const html = [
+    makeRow('/topics/view/12345_test.html', 'Anime Ep 01'),
+    makeRow('https://evil.example/phish', 'Evil Item'),
+    makeRow('//evil.example/topics/view/999', 'Protocol Relative'),
+    makeRow('/topics/view/../../etc/passwd', 'Traversal'),
+  ].join('\n')
+
+  const res = extractList(html)
+  assert.equal(res.Resources.length, 4)
+  assert.equal(res.Resources[0].PageUrl, 'https://share.dmhy.org/topics/view/12345_test.html')
+  assert.equal(res.Resources[1].PageUrl, '未能成功解析资源发布页面')
+  assert.equal(res.Resources[2].PageUrl, '未能成功解析资源发布页面')
+  assert.equal(res.Resources[3].PageUrl, '未能成功解析资源发布页面')
+})
+
+test('handleRequest fetches list and realtime concurrently and deduplicates via Set', async () => {
+  const started = []
+  let resolveList
+  let resolveRealtime
+  const listPromise = new Promise(r => { resolveList = r })
+  const realtimePromise = new Promise(r => { resolveRealtime = r })
+
+  const mockFetcher = async (url, init) => {
+    assert.equal(init.redirect, 'manual')
+    started.push(url)
+    return url.includes('keyword=') ? await listPromise : await realtimePromise
+  }
+
+  const req = new Request('https://secret-host.example.org/list?keyword=Frieren%20$realtime:1', {
+    headers: VALID_UA,
+  })
+  const respPromise = handleRequest(req, BASE_ENV, null, mockFetcher)
+
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(started.length, 2)
+
+  resolveList(new Response(makeRow('/topics/view/1_ep1.html', 'Frieren Ep 01')))
+  resolveRealtime(new Response(
+    makeRow('/topics/view/1_ep1.html', 'Frieren Ep 01') +
+    makeRow('/topics/view/2_ep2.html', 'Frieren Ep 02') +
+    makeRow('/topics/view/2_ep2.html', 'Frieren Ep 02')
+  ))
+
+  const res = await respPromise
+  assert.equal(res.status, 200)
+  const data = await res.json()
+  assert.equal(data.Resources.length, 2)
+  assert.equal(data.Resources[0].Title, 'Frieren Ep 02')
+  assert.equal(data.Resources[1].Title, 'Frieren Ep 01')
+})
+
+test('fetchDmhy blocks cross-origin redirects and allows same-origin redirects', async () => {
+  const req = new Request('https://secret-host.example.org/list?keyword=test', { headers: VALID_UA })
+  const crossOriginRes = await handleRequest(req, BASE_ENV, null, async () => new Response(null, {
+    status: 302,
+    headers: { location: 'https://evil.example/steal' },
+  }))
+  assert.equal(crossOriginRes.status, 502)
+
+  let hops = 0
+  const sameOriginRes = await handleRequest(req, BASE_ENV, null, async url => {
+    hops++
+    if (hops === 1) {
+      return new Response(null, { status: 302, headers: { location: '/topics/list/page/1?keyword=test&redirected=1' } })
+    }
+    assert.ok(url.startsWith('https://share.dmhy.org/'))
+    return new Response(makeRow('/topics/view/9_ok.html', 'Redirected OK'))
+  })
+  assert.equal(sameOriginRes.status, 200)
+  const body = await sameOriginRes.json()
+  assert.equal(body.Resources[0].Title, 'Redirected OK')
+})
+
+test('fetchDmhy rejects upstream responses exceeding 5 MB', async () => {
+  const req = new Request('https://secret-host.example.org/list?keyword=huge', { headers: VALID_UA })
+  const res = await handleRequest(req, BASE_ENV, null, async () => new Response('a'.repeat(5 * 1024 * 1024 + 10)))
+  assert.equal(res.status, 502)
 })

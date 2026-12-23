@@ -6,6 +6,8 @@ const DMHY = {
 }
 
 const UPSTREAM_TIMEOUT_MS = 8000
+const MAX_UPSTREAM_BYTES = 5 * 1024 * 1024
+const MAX_UPSTREAM_REDIRECTS = 3
 const MAX_KEYWORD_LEN = 200
 const MAX_TYPE_ID = 9999
 const MAX_SUBGROUP_ID = 99999
@@ -22,6 +24,7 @@ const CACHE_TTL = {
 
 const SECURITY_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
+  'content-security-policy': "default-src 'none'",
   'x-content-type-options': 'nosniff',
   'x-robots-tag': 'noindex, nofollow, noarchive',
   'referrer-policy': 'no-referrer',
@@ -76,12 +79,15 @@ const OPTION_DEFAULTS = {
 }
 
 function constantTimeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+  if (typeof a !== 'string' || typeof b !== 'string') {
     return false
   }
-  let diff = 0
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  const len = Math.max(a.length, b.length)
+  let diff = a.length ^ b.length
+  for (let i = 0; i < len; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0
+    const cb = i < b.length ? b.charCodeAt(i) : 0
+    diff |= ca ^ cb
   }
   return diff === 0
 }
@@ -167,6 +173,21 @@ function formatPublishDate(raw) {
   }
 }
 
+function sanitizePageUrl(rawPageUrl) {
+  if (typeof rawPageUrl !== 'string') return UNKNOWN.PageUrl
+  const trimmed = rawPageUrl.trim()
+  if (!trimmed.startsWith('/topics/view/')) return UNKNOWN.PageUrl
+  try {
+    const parsed = new URL(trimmed, DMHY_BASE)
+    if (parsed.origin !== DMHY_BASE || !parsed.pathname.startsWith('/topics/view/')) {
+      return UNKNOWN.PageUrl
+    }
+    return parsed.href
+  } catch {
+    return UNKNOWN.PageUrl
+  }
+}
+
 export function extractSubgroups(html) {
   const decodedHtml = html.replace(/&amp;/gi, '&')
   const rawSubgroups = extractAll(decodedHtml, REGEX.Subgroups, ['Id', 'Name'])
@@ -202,7 +223,7 @@ function extractListItem(element) {
     SubgroupId: Number(SubgroupId) || UNKNOWN.SubgroupId,
     SubgroupName: SubgroupName || UNKNOWN.SubgroupName,
     Magnet: Magnet || UNKNOWN.Magnet,
-    PageUrl: PageUrl === null ? UNKNOWN.PageUrl : DMHY_BASE + PageUrl,
+    PageUrl: sanitizePageUrl(PageUrl),
     FileSize: FileSize || UNKNOWN.FileSize,
     PublishDate: PublishDate === null ? UNKNOWN.PublishDate : formatPublishDate(PublishDate),
   }
@@ -225,37 +246,102 @@ function extractExtraRealtime(html, keyword, subgroup, type, originalResources) 
   const elements = extractAll(html, REGEX.List.Resources, [])
   if (elements === null) return []
 
-  const words = keyword.split(' ')
+  const words = keyword.trim() ? keyword.trim().split(/\s+/).map(w => w.toLowerCase()) : []
+  const seenUrls = new Set(originalResources.map(item => item.PageUrl))
   const extra = []
   for (const el of elements) {
     const res = extractListItem(el)
     const lowerTitle = res.Title.toLowerCase()
-    const isKeywordMatched = words.every(word => lowerTitle.includes(word.toLowerCase()))
+    const isKeywordMatched = words.every(word => lowerTitle.includes(word))
     const isSubgroupMatched = subgroup === 0 ? true : res.SubgroupId === subgroup
     const isTypeMatched = type === 0 ? true : res.TypeId === type
-    const isDuplicated = originalResources.some(item => res.PageUrl === item.PageUrl)
-    if (isKeywordMatched && isSubgroupMatched && isTypeMatched && !isDuplicated) {
+    if (isKeywordMatched && isSubgroupMatched && isTypeMatched && !seenUrls.has(res.PageUrl)) {
+      seenUrls.add(res.PageUrl)
       extra.push(res)
     }
   }
   return extra
 }
 
+async function readTextWithLimit(res, maxBytes) {
+  const contentLengthHeader = res.headers && typeof res.headers.get === 'function'
+    ? res.headers.get('content-length')
+    : null
+  if (contentLengthHeader && /^\d+$/.test(contentLengthHeader) && Number(contentLengthHeader) > maxBytes) {
+    throw new Error('Upstream response too large')
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let totalBytes = 0
+    let text = ''
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error('Upstream response too large')
+        }
+        text += decoder.decode(value, { stream: true })
+      }
+      text += decoder.decode()
+      return text
+    } finally {
+      reader.releaseLock()
+    }
+  }
+
+  const text = await res.text()
+  if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    throw new Error('Upstream response too large')
+  }
+  return text
+}
+
 async function fetchDmhy(targetUrl, fetcher = fetch) {
-  if (!targetUrl.startsWith(`${DMHY_BASE}/`)) {
-    throw new Error('Blocked non-allowlisted upstream URL')
+  let currentUrl = targetUrl
+  for (let redirects = 0; redirects <= MAX_UPSTREAM_REDIRECTS; redirects++) {
+    if (!currentUrl.startsWith(`${DMHY_BASE}/`)) {
+      throw new Error('Blocked non-allowlisted upstream URL')
+    }
+    const res = await fetcher(currentUrl, {
+      headers: {
+        accept: 'text/html;charset=utf-8',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0',
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    })
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('location')
+        : null
+      if (!location || redirects === MAX_UPSTREAM_REDIRECTS) {
+        throw new Error(`Upstream redirect rejected (${res.status})`)
+      }
+      let nextUrl
+      try {
+        nextUrl = new URL(location, currentUrl)
+      } catch {
+        throw new Error('Invalid upstream redirect URL')
+      }
+      if (nextUrl.origin !== DMHY_BASE) {
+        throw new Error('Blocked cross-origin upstream redirect')
+      }
+      currentUrl = nextUrl.href
+      continue
+    }
+
+    if (!res.ok) {
+      throw new Error(`Upstream status ${res.status}`)
+    }
+    return await readTextWithLimit(res, MAX_UPSTREAM_BYTES)
   }
-  const res = await fetcher(targetUrl, {
-    headers: {
-      accept: 'text/html;charset=utf-8',
-      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0',
-    },
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-  })
-  if (!res.ok) {
-    throw new Error(`Upstream status ${res.status}`)
-  }
-  return await res.text()
+  throw new Error('Too many upstream redirects')
 }
 
 function buildListUpstreamUrl(page, keyword, type, subgroup) {
@@ -334,7 +420,8 @@ export async function handleRequest(request, env = {}, ctx = null, fetcher = fet
     parsedOptions = parsed.options
 
     ttl = parsedOptions.realtime > 0 ? CACHE_TTL.listRealtime : CACHE_TTL.list
-    canonicalCacheUrl = `https://cache.internal/list?keyword=${encodeURIComponent(rawKeyword)}&type=${type}&subgroup=${subgroup}`
+    const normalizedKeyword = parsedKeyword.trim().replace(/\s+/g, ' ')
+    canonicalCacheUrl = `https://cache.internal/list?keyword=${encodeURIComponent(normalizedKeyword)}&type=${type}&subgroup=${subgroup}&page=${parsedOptions.page}&realtime=${parsedOptions.realtime}&limit=${parsedOptions.limit}`
   } else {
     ttl = CACHE_TTL[pathname === '/type' ? 'type' : 'subgroup']
     canonicalCacheUrl = `https://cache.internal${pathname}`
@@ -366,12 +453,16 @@ export async function handleRequest(request, env = {}, ctx = null, fetcher = fet
       payload = { Subgroups: extractSubgroups(html) }
     } else {
       const listUrl = buildListUpstreamUrl(parsedOptions.page, parsedKeyword, type, subgroup)
-      const listHtml = await fetchDmhy(listUrl, fetcher)
+      const realtimeUrl = parsedOptions.realtime > 0
+        ? `${DMHY.index_url_prefix}${parsedOptions.realtime}`
+        : null
+      const [listHtml, realtimeHtml] = await Promise.all([
+        fetchDmhy(listUrl, fetcher),
+        realtimeUrl ? fetchDmhy(realtimeUrl, fetcher) : Promise.resolve(null),
+      ])
       const result = extractList(listHtml)
 
-      if (parsedOptions.realtime > 0) {
-        const realtimeUrl = `${DMHY.index_url_prefix}${parsedOptions.realtime}`
-        const realtimeHtml = await fetchDmhy(realtimeUrl, fetcher)
+      if (realtimeHtml !== null) {
         const extra = extractExtraRealtime(
           realtimeHtml,
           parsedKeyword,
